@@ -721,6 +721,71 @@ pub async fn list_factors(
 	req.respond(r)
 }
 
+/// A session for exactly this person, for a server that already holds proof of them (one that
+/// exchanges a person's long-lived access token for a short session as that person). By id, so it
+/// reaches the very row asked about, a SAML row included, where a link by address reaches only the
+/// row without single sign-on (and, for an address with no such row, would make one). DIVERGENCES
+/// D25.
+///
+/// The session is marked `token` in `amr` (so `aal1`, never a provider's entry), ends with its
+/// access token (`not_after`), and the answer carries no refresh token. A banned or deleted person
+/// gets none; the audit log names the admin role that asked.
+pub async fn issue_user_session(
+	axum::extract::State(app): Shared,
+	Path(id): Path<String>,
+	req: Req,
+) -> Response {
+	let r = async {
+		let claims = super::require_admin(&app, &req).await?;
+		let mut u = load_user(&app, &id).await?;
+		if u.deleted_at.is_some() {
+			return Err(ApiError::not_found("user_not_found", "User not found"));
+		}
+		if u.is_banned() {
+			return Err(ApiError::forbidden("user_banned", "User is banned"));
+		}
+		let not_after =
+			time::OffsetDateTime::now_utc() + time::Duration::seconds(app.config.jwt_exp);
+		let mut conn = app.pool.get().await.map_err(super::pool_error)?;
+		let tx = conn
+			.transaction()
+			.await
+			.map_err(db("Database error granting user"))?;
+		audit_admin(&tx, &claims, "user_session_issued", &req, user_traits(&u)).await?;
+		let mut headers = axum::http::HeaderMap::new();
+		let mut body = super::token::issue_session(
+			&app,
+			&tx,
+			&req,
+			&mut headers,
+			&mut u,
+			TOKEN_METHOD,
+			super::token::Grant {
+				factor_id: None,
+				not_after: Some(not_after),
+				tag: None,
+			},
+		)
+		.await?;
+		tx.commit()
+			.await
+			.map_err(db("Database error granting user"))?;
+		if let Some(o) = body.as_object_mut() {
+			o.remove("refresh_token");
+		}
+		let mut resp = crate::json::ok(&body);
+		for (k, v) in headers.iter() {
+			resp.headers_mut().insert(k.clone(), v.clone());
+		}
+		Ok(resp)
+	}
+	.await;
+	req.respond(r)
+}
+
+/// The `amr` method of a session [`issue_user_session`] makes.
+pub const TOKEN_METHOD: &str = "token";
+
 pub async fn delete_factor(
 	axum::extract::State(app): Shared,
 	Path((id, fid)): Path<(String, String)>,

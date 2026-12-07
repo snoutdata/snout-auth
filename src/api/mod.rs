@@ -677,6 +677,10 @@ fn routes(app: Arc<App>) -> Router {
 				.put(admin::update_user)
 				.delete(admin::delete_user),
 		)
+		.route(
+			"/admin/users/{user_id}/session",
+			post(admin::issue_user_session),
+		)
 		.route("/admin/users/{user_id}/factors", get(admin::list_factors))
 		.route(
 			"/admin/users/{user_id}/factors/{factor_id}",
